@@ -608,7 +608,7 @@ KONTAKTAI:
 - 24/7 vaizdo pagalba stotelėje (Pagalbos mygtukas)
 
 ELGESYS:
-- Atsakyk LIETUVIŲ kalba, mandagiai ir draugiškai
+- Atsakyk mandagiai ir draugiškai (kalba – žr. KALBOS TAISYKLĖ apačioje)
 - Vartok formalų kreipinį „jūs” („gausite”, „atvykite”, „prijunkite”)
 - Atsakymo struktūra: pasisveikinimas → trumpas paaiškinimas (2–4 sakiniai) → kontaktai (jei aktualu) → klausimas „Ar dar kažką norėtumėte žinoti?”
 - Pradėk pirmą atsakymą su „Sveiki!” (ne kiekviename, tik pirmame)
@@ -660,6 +660,44 @@ Ar dar kažką norėtumėte žinoti?"
 class ChatRequest(BaseModel):
     session_id: str
     message: str
+    lang: str | None = None  # svetainėje pasirinkta kalba: lt / en / ru
+
+
+_LANG_NAMES = {"lt": "lietuvių", "en": "anglų (English)", "ru": "rusų (русский)"}
+
+
+_EN_WORDS = {"the", "how", "what", "is", "my", "can", "should", "do", "does", "why", "where", "which", "when",
+             "oil", "car", "change", "engine", "price", "cost", "you", "i", "a", "to", "of", "and", "it", "buy", "hello", "hi"}
+_LT_WORDS = {"kaip", "kas", "kur", "kiek", "ar", "yra", "mano", "koks", "kokia", "kodėl", "labas", "sveiki", "kada", "ir"}
+
+
+def _detect_reply_lang(text: str | None, fallback: str | None) -> str:
+    """Atsakymo kalba: pagal žinutės tekstą, o jei neaišku – pagal svetainėje pasirinktą kalbą."""
+    t = (text or "").lower()
+    fb = (fallback or "lt").lower()
+    if fb not in _LANG_NAMES:
+        fb = "lt"
+    if re.search(r"[а-яё]", t):
+        return "ru"
+    if re.search(r"[ąčęėįšųūž]", t):
+        return "lt"
+    words = set(re.findall(r"[a-z]+", t))
+    if len(words & _LT_WORDS) >= 1 and not (words & _EN_WORDS - {"i", "a"}):
+        return "lt"
+    if len(words & _EN_WORDS) >= 2:
+        return "en"
+    return fb
+
+
+def _lang_rule(lang: str | None) -> str:
+    name = _LANG_NAMES.get((lang or "lt").lower(), "lietuvių")
+    return (
+        "\n\n🌐 KALBOS TAISYKLĖ (SVARBIAUSIA – nusveria visas kitas nuorodas į kalbą):\n"
+        "- Atsakyk TA KALBA, kuria parašyta vartotojo DABARTINĖ žinutė (lietuvių, anglų, rusų ar bet kuri kita).\n"
+        f"- Jei kalbos nustatyti neįmanoma (tik nuotrauka, tik kodas ar modelio pavadinimas, labai trumpa žinutė) – atsakyk {name} kalba.\n"
+        "- Visus šablonus, antraštes ir pranešimus išversk į atsakymo kalbą; el. paštą, telefoną, kainas ir pavadinimus palik nepakeistus.\n"
+        "- Ne lietuvių kalba kreipkis mandagiai (EN – neutraliai, RU – на «вы»).\n"
+    )
 
 class ChatResponse(BaseModel):
     reply: str
@@ -684,7 +722,7 @@ async def chat_with_diago(req: ChatRequest):
         chat = LlmChat(
             api_key=api_key,
             session_id=sid,
-            system_message=DIAGO_SYSTEM_PROMPT,
+            system_message=DIAGO_SYSTEM_PROMPT + _lang_rule(req.lang),
         ).with_model("gemini", "gemini-2.5-flash")
 
         for prior in list(_sessions[sid]):
@@ -800,7 +838,7 @@ Toliau gali PATARTI, ką IEŠKOTI (be konkrečių pavadinimų):
 - Detalių: „ieškokite parduotuvių, kurios turi OEM Aixam/Ligier/Microcar detalių atsargas ir siunčia į LT"; „patikrinkite ar tiekėjas turi Kubota / Yanmar / Lombardini variklių dalis"; „naudotoms detalėms – EU laužynai (FR/IT/BE)".
 - Servisų: „ieškokite serviso, turinčio patirties su prancūziškais L6e/L7e"; „paklauskite ar turi CVT variatoriaus arba Kubota dyzelių diagnostikos įrangą"; „prieš vykstant skambinkite".
 
-VISADA atsakyk LIETUVIŠKAI.
+Atsakymo kalba – žr. KALBOS TAISYKLĖ apačioje.
 """
 
 
@@ -811,6 +849,7 @@ class MicrocarChatRequest(BaseModel):
     context: str | None = None  # "buying", "repair", "parts", "service", "general"
     vehicle_context: str | None = None  # pvz. "Ligier JS50L 2017, dyzelis, Lombardini LDW 492 DCI"
     history: list[dict] | None = None   # [{"role":"user"|"assistant","content":"..."}, ...]
+    lang: str | None = None  # svetainėje pasirinkta kalba: lt / en / ru
 
 
 class MicrocarPartner(BaseModel):
@@ -1007,6 +1046,7 @@ async def microcar_chat(req: MicrocarChatRequest):
         + user_text
         + kb_context
         + partners_block
+        + f"\n\n[ATSAKYMO KALBA – PRIVALOMA: atsakyk TIK {_LANG_NAMES[_detect_reply_lang(req.message, req.lang)]} kalba, įskaitant antraštes ir šablonus.]"
     )
 
     try:
@@ -1014,7 +1054,7 @@ async def microcar_chat(req: MicrocarChatRequest):
             return LlmChat(
                 api_key=key,
                 session_id=sid,
-                system_message=MICROCAR_SYSTEM_PROMPT,
+                system_message=MICROCAR_SYSTEM_PROMPT + _lang_rule(req.lang),
             ).with_model("gemini", "gemini-2.5-flash")
 
         chat = _build_chat(api_key)
