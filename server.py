@@ -4150,6 +4150,156 @@ async def admin_renewal_mark_done(req: RenewalDoneRequest, authorization: str | 
     return {"ok": True, "updated": res.modified_count}
 
 
+# ============================================================
+# Pranešimai apie stotelių atidarymą (lankytojų el. paštai)
+# ============================================================
+STATION_CITIES = ["Kėdainiai", "Vilnius", "Kaunas", "Šiauliai", "Panevėžys"]
+
+
+class StationNotifyRequest(BaseModel):
+    email: str
+    city: str
+    consent: bool = False
+
+
+class StationNotifySend(BaseModel):
+    city: str
+    address: str = ""
+    message: str = ""
+
+
+class StationNotifyDelete(BaseModel):
+    email: str
+    city: str
+
+
+def _station_email_html(title: str, body_html: str, unsub_link: str) -> str:
+    return f"""<div style="font-family:Arial,sans-serif;background:#140b06;padding:28px;color:#f5e6d3;">
+  <div style="max-width:560px;margin:0 auto;background:#1e1209;border:1px solid #3b2416;border-radius:14px;padding:26px;">
+    <h2 style="color:#e8a866;margin:0 0 14px;">{title}</h2>
+    <div style="font-size:15px;line-height:1.6;color:#f5e6d3;">{body_html}</div>
+    <p style="margin-top:22px;"><a href="{_public_site_url()}" style="background:#d4904c;color:#140b06;padding:11px 20px;border-radius:10px;text-decoration:none;font-weight:bold;">Atidaryti diago.lt</a></p>
+    <p style="font-size:12px;color:#8a7560;margin-top:24px;">Šį laišką gavote, nes užsiprenumeravote pranešimą diago.lt svetainėje.
+    <a href="{unsub_link}" style="color:#8a7560;">Atsisakyti pranešimų</a></p>
+  </div></div>"""
+
+
+def _station_unsub_link(token: str) -> str:
+    base = os.environ.get("PUBLIC_BACKEND_URL", "https://diago-backend.onrender.com").rstrip("/")
+    return f"{base}/api/stations/unsubscribe?token={token}"
+
+
+@api_router.post("/stations/notify")
+async def stations_notify(req: StationNotifyRequest, background_tasks: BackgroundTasks):
+    """Lankytojas palieka el. paštą – gaus laišką, kai atsidarys jo miesto stotelė."""
+    city = req.city.strip()
+    if city not in STATION_CITIES:
+        raise HTTPException(status_code=400, detail="Nežinomas miestas.")
+    if not req.consent:
+        raise HTTPException(status_code=400, detail="Pažymėkite sutikimą gauti pranešimą.")
+    email = (req.email or "").strip().lower()[:150]
+    if not re.match(r"^[^\s@]+@[^\s@]+\.[^\s@]+$", email):
+        raise HTTPException(status_code=400, detail="Neteisingas el. pašto formatas.")
+    if email.rsplit("@", 1)[-1] in _DISPOSABLE_DOMAINS:
+        raise HTTPException(status_code=400, detail="Laikinieji el. pašto adresai nepriimami.")
+    db = _get_db()
+    if db is None:
+        raise HTTPException(status_code=503, detail="DB nepasiekiama.")
+    existing = await db.station_notify.find_one({"email": email, "city": city}, {"_id": 0})
+    if existing and not existing.get("unsubscribed"):
+        return {"ok": True, "message": f"Jūs jau užsiregistravę – pranešime, kai atsidarys {city} stotelė."}
+    token = secrets.token_urlsafe(24)
+    await db.station_notify.update_one(
+        {"email": email, "city": city},
+        {"$set": {"email": email, "city": city, "notified": False, "unsubscribed": False,
+                  "token": token, "created_at": datetime.now(timezone.utc)}},
+        upsert=True,
+    )
+    html = _station_email_html(
+        f"Pranešime, kai atsidarys {city} stotelė",
+        f"<p>Ačiū! Kai tik <strong>{city}</strong> atsidarys DiaGO savitarnos stotelė, atsiųsime Jums laišką su tikslia vieta.</p>",
+        _station_unsub_link(token),
+    )
+    background_tasks.add_task(_send_email, email, f"DiaGO – pranešimas apie {city} stotelę", html)
+    logger.info("🔔 Stotelės pranešimo prenumerata: %s (%s)", email, city)
+    return {"ok": True, "message": f"Ačiū! Pranešime el. paštu, kai atsidarys {city} stotelė."}
+
+
+@api_router.get("/stations/unsubscribe")
+async def stations_unsubscribe(token: str):
+    from fastapi.responses import HTMLResponse
+    db = _get_db()
+    ok = False
+    if db is not None and token:
+        res = await db.station_notify.update_one({"token": token}, {"$set": {"unsubscribed": True}})
+        ok = res.matched_count > 0
+    msg = "Pranešimų atsisakyta. Daugiau laiškų nebesiųsime." if ok else "Nuoroda negaliojanti arba jau panaudota."
+    return HTMLResponse(f"<html><head><meta charset='utf-8'><meta name='viewport' content='width=device-width'></head>"
+                        f"<body style='font-family:Arial;background:#140b06;color:#f5e6d3;text-align:center;padding:60px 20px;'>"
+                        f"<h2 style='color:#e8a866;'>DiaGO</h2><p>{msg}</p>"
+                        f"<p><a style='color:#e8a866;' href='{_public_site_url()}'>Grįžti į diago.lt</a></p></body></html>")
+
+
+@api_router.get("/admin/station-notify")
+async def admin_station_notify(authorization: str | None = Header(default=None)):
+    _require_admin(authorization)
+    db = _get_db()
+    if db is None:
+        return {"items": [], "counts": {}, "db_offline": True}
+    items = await db.station_notify.find({}, {"_id": 0, "token": 0}).sort("created_at", -1).to_list(5000)
+    counts = {c: {"waiting": 0, "notified": 0} for c in STATION_CITIES}
+    for it in items:
+        if it.get("unsubscribed"):
+            continue
+        c = counts.setdefault(it["city"], {"waiting": 0, "notified": 0})
+        c["notified" if it.get("notified") else "waiting"] += 1
+    return {"items": items, "counts": counts}
+
+
+@api_router.post("/admin/station-notify/send")
+async def admin_station_notify_send(req: StationNotifySend, authorization: str | None = Header(default=None)):
+    """Išsiunčia laišką visiems laukiantiems pasirinkto miesto prenumeratoriams."""
+    _require_admin(authorization)
+    db = _get_db()
+    if db is None:
+        raise HTTPException(status_code=503, detail="DB nepasiekiama.")
+    if not _smtp_config():
+        raise HTTPException(status_code=400, detail="SMTP nenustatytas – laiškų išsiųsti negalima.")
+    city = req.city.strip()
+    subs = await db.station_notify.find(
+        {"city": city, "notified": False, "unsubscribed": {"$ne": True}}, {"_id": 0}
+    ).to_list(5000)
+    addr = f"<p>📍 Adresas: <strong>{req.address.strip()[:200]}</strong></p>" if req.address.strip() else ""
+    extra = f"<p>{req.message.strip()[:1000]}</p>" if req.message.strip() else ""
+    sent = failed = 0
+    for s in subs:
+        html = _station_email_html(
+            f"{city} DiaGO stotelė jau atidaryta!",
+            f"<p>Sveiki! Kaip ir žadėjome – <strong>{city}</strong> DiaGO savitarnos stotelė jau veikia. "
+            f"Atvažiuokite ir patikrinkite savo automobilį per ~10 min.</p>{addr}{extra}",
+            _station_unsub_link(s.get("token", "")),
+        )
+        if await _send_email(s["email"], f"DiaGO stotelė {city} jau atidaryta!", html):
+            sent += 1
+            await db.station_notify.update_one(
+                {"email": s["email"], "city": city},
+                {"$set": {"notified": True, "notified_at": datetime.now(timezone.utc)}},
+            )
+        else:
+            failed += 1
+    return {"ok": True, "sent": sent, "failed": failed, "total": len(subs)}
+
+
+@api_router.post("/admin/station-notify/delete")
+async def admin_station_notify_delete(req: StationNotifyDelete, authorization: str | None = Header(default=None)):
+    _require_admin(authorization)
+    db = _get_db()
+    if db is None:
+        raise HTTPException(status_code=503, detail="DB nepasiekiama.")
+    res = await db.station_notify.delete_one({"email": req.email.strip().lower(), "city": req.city.strip()})
+    return {"ok": True, "deleted": res.deleted_count}
+
+
 async def _maybe_reset_monthly_quota(db, user: dict) -> dict:
     """Jei einamasis mėnesinis ciklas baigėsi (subscription_renews_at praeity) – reset'inam kvotą."""
     if not user or not user.get("subscription_active"):
